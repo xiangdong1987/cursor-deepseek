@@ -1,3 +1,6 @@
+//go:build ollama
+// +build ollama
+
 package main
 
 import (

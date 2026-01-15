@@ -10,23 +10,20 @@ RUN apk add --no-cache git
 # Set working directory
 WORKDIR /app
 
-# Copy go mod files first for better caching
-COPY go.mod go.sum ./
+# Copy proxy module files first for better caching
+COPY proxy/go.mod proxy/go.sum ./proxy/
 
 # Download dependencies
+WORKDIR /app/proxy
 RUN go mod download
 
 # Copy source files
-COPY . .
+WORKDIR /app
+COPY proxy/ ./proxy/
 
-# Build the application based on the selected variant
-RUN if [ "$PROXY_VARIANT" = "openrouter" ]; then \
-        CGO_ENABLED=0 GOOS=linux go build -o proxy proxy-openrouter.go; \
-    elif [ "$PROXY_VARIANT" = "ollama" ]; then \
-        CGO_ENABLED=0 GOOS=linux go build -o proxy proxy-ollama.go; \
-    else \
-        CGO_ENABLED=0 GOOS=linux go build -o proxy proxy.go; \
-    fi
+# Build the application based on the selected variant using build tags
+WORKDIR /app/proxy
+RUN CGO_ENABLED=0 GOOS=linux go build -tags ${PROXY_VARIANT} -o /app/proxy-server .
 
 # Final stage
 FROM alpine:latest
@@ -38,10 +35,10 @@ RUN apk --no-cache add ca-certificates
 WORKDIR /app
 
 # Copy the binary from builder
-COPY --from=builder /app/proxy .
+COPY --from=builder /app/proxy-server .
 
 # Expose port 9000
 EXPOSE 9000
 
 # Run the application
-CMD ["./proxy"] 
+CMD ["./proxy-server"]

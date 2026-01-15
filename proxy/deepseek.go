@@ -14,7 +14,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -40,24 +42,171 @@ type Config struct {
 
 var activeConfig Config
 
+// LogLevel represents the severity of a log message
+type LogLevel int
+
+const (
+	LevelDebug LogLevel = iota
+	LevelInfo
+	LevelWarn
+	LevelError
+)
+
+// FileLogger provides file-based logging
+type FileLogger struct {
+	mu       sync.Mutex
+	file     *os.File
+	prefix   string
+	logLevel LogLevel
+}
+
+// NewFileLogger creates a new file logger
+func NewFileLogger(filename, prefix string) (*FileLogger, error) {
+	// Create logs directory if it doesn't exist
+	logDir := filepath.Dir(filename)
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create log directory: %v", err)
+	}
+
+	// Open or create the log file
+	file, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open log file: %v", err)
+	}
+
+	return &FileLogger{
+		file:     file,
+		prefix:   prefix,
+		logLevel: LevelInfo, // Default to Info level
+	}, nil
+}
+
+// Log writes a log message with timestamp
+func (l *FileLogger) Log(format string, args ...interface{}) {
+	l.LogLevel(LevelInfo, format, args...)
+}
+
+// LogLevel writes a log message with specified level
+func (l *FileLogger) LogLevel(level LogLevel, format string, args ...interface{}) {
+	if level < l.logLevel {
+		return // Skip if below current log level
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	timestamp := time.Now().Format("2006/01/02 15:04:05.000000")
+	message := fmt.Sprintf(format, args...)
+
+	// Add level prefix
+	levelPrefix := ""
+	switch level {
+	case LevelDebug:
+		levelPrefix = "DEBUG"
+	case LevelInfo:
+		levelPrefix = "INFO"
+	case LevelWarn:
+		levelPrefix = "WARN"
+	case LevelError:
+		levelPrefix = "ERROR"
+	}
+
+	logLine := fmt.Sprintf("%s %s [%s]: %s\n", timestamp, l.prefix, levelPrefix, message)
+	l.file.WriteString(logLine)
+}
+
+// SetLogLevel sets the minimum log level
+func (l *FileLogger) SetLogLevel(level LogLevel) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.logLevel = level
+}
+
+// logf is a helper function for logging (replaces log.Printf)
+func logf(format string, args ...interface{}) {
+	if fileLogger != nil {
+		fileLogger.Log(format, args...)
+	}
+}
+
+// logDebug logs debug messages
+func logDebug(format string, args ...interface{}) {
+	if fileLogger != nil {
+		fileLogger.LogLevel(LevelDebug, format, args...)
+	}
+}
+
+// logError logs error messages
+func logError(format string, args ...interface{}) {
+	if fileLogger != nil {
+		fileLogger.LogLevel(LevelError, format, args...)
+	}
+}
+
+// Close closes the log file
+func (l *FileLogger) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.file != nil {
+		return l.file.Close()
+	}
+	return nil
+}
+
+// Global logger instance
+var fileLogger *FileLogger
+
 func init() {
 	// Load .env file
 	if err := godotenv.Load(); err != nil {
-		log.Printf("Warning: .env file not found or error loading it: %v", err)
+		fmt.Fprintf(os.Stderr, "Warning: .env file not found or error loading it: %v\n", err)
 	}
 
 	// Get DeepSeek API key
 	deepseekAPIKey = os.Getenv("DEEPSEEK_API_KEY")
 	if deepseekAPIKey == "" {
-		log.Fatal("DEEPSEEK_API_KEY environment variable is required")
+		fmt.Fprintln(os.Stderr, "DEEPSEEK_API_KEY environment variable is required")
+		os.Exit(1)
 	}
 
 	// Parse command line arguments
 	modelFlag := "chat" // default value
+	logFile := "proxy.log"
+	logLevel := "info"
 	for i, arg := range os.Args {
 		if arg == "-model" && i+1 < len(os.Args) {
 			modelFlag = os.Args[i+1]
 		}
+		if arg == "-log" && i+1 < len(os.Args) {
+			logFile = os.Args[i+1]
+		}
+		if arg == "-loglevel" && i+1 < len(os.Args) {
+			logLevel = os.Args[i+1]
+		}
+	}
+
+	// Initialize file logger
+	var err error
+	fileLogger, err = NewFileLogger(logFile, "proxy")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to initialize file logger: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Set log level
+	switch strings.ToLower(logLevel) {
+	case "debug":
+		fileLogger.SetLogLevel(LevelDebug)
+	case "info":
+		fileLogger.SetLogLevel(LevelInfo)
+	case "warn":
+		fileLogger.SetLogLevel(LevelWarn)
+	case "error":
+		fileLogger.SetLogLevel(LevelError)
+	default:
+		fmt.Fprintf(os.Stderr, "Invalid log level: %s. Using 'info'\n", logLevel)
+		fileLogger.SetLogLevel(LevelInfo)
 	}
 
 	// Configure the active endpoint and model based on the flag
@@ -73,14 +222,14 @@ func init() {
 			model:    deepseekChatModel,
 		}
 	default:
-		log.Printf("Invalid model specified: %s. Using default chat model.", modelFlag)
+		fileLogger.Log("Invalid model specified: %s. Using default chat model.", modelFlag)
 		activeConfig = Config{
 			endpoint: deepseekEndpoint,
 			model:    deepseekChatModel,
 		}
 	}
 
-	log.Printf("Initialized with model: %s using endpoint: %s", activeConfig.model, activeConfig.endpoint)
+	fileLogger.Log("Initialized with model: %s using endpoint: %s", activeConfig.model, activeConfig.endpoint)
 }
 
 // Models response structure
@@ -202,7 +351,7 @@ func convertToolChoice(choice interface{}) string {
 func convertMessages(messages []Message) []Message {
 	converted := make([]Message, len(messages))
 	for i, msg := range messages {
-		log.Printf("Converting message %d - Role: %s", i, msg.Role)
+		logf("Converting message %d - Role: %s", i, msg.Role)
 		converted[i] = msg
 
 		// Convert array-format content to string format for DeepSeek
@@ -212,7 +361,7 @@ func convertMessages(messages []Message) []Message {
 
 		// Handle assistant messages with tool calls
 		if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
-			log.Printf("Processing assistant message with %d tool calls", len(msg.ToolCalls))
+			logf("Processing assistant message with %d tool calls", len(msg.ToolCalls))
 			// DeepSeek expects tool_calls in a specific format
 			toolCalls := make([]ToolCall, len(msg.ToolCalls))
 			for j, tc := range msg.ToolCalls {
@@ -221,14 +370,14 @@ func convertMessages(messages []Message) []Message {
 					Type:     "function",
 					Function: tc.Function,
 				}
-				log.Printf("Tool call %d - ID: %s, Function: %s", j, tc.ID, tc.Function.Name)
+				logDebug("Tool call %d - ID: %s, Function: %s", j, tc.ID, tc.Function.Name)
 			}
 			converted[i].ToolCalls = toolCalls
 		}
 
 		// Handle function response messages
 		if msg.Role == "function" {
-			log.Printf("Converting function response to tool response")
+			logf("Converting function response to tool response")
 			// Convert to tool response format
 			converted[i].Role = "tool"
 		}
@@ -236,9 +385,9 @@ func convertMessages(messages []Message) []Message {
 
 	// Log the final converted messages
 	for i, msg := range converted {
-		log.Printf("Final message %d - Role: %s, Content: %s", i, msg.Role, truncateString(msg.GetContentString(), 50))
+		logDebug("Final message %d - Role: %s, Content: %s", i, msg.Role, truncateString(msg.GetContentString(), 50))
 		if len(msg.ToolCalls) > 0 {
-			log.Printf("Message %d has %d tool calls", i, len(msg.ToolCalls))
+			logf("Message %d has %d tool calls", i, len(msg.ToolCalls))
 		}
 	}
 
@@ -264,19 +413,35 @@ type DeepSeekRequest struct {
 }
 
 func main() {
-	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.Lshortfile)
+	// Disable standard log output
+	log.SetOutput(io.Discard)
+
+	defer func() {
+		if fileLogger != nil {
+			fileLogger.Close()
+		}
+	}()
+
+	fileLogger.Log("Starting proxy server on :9000")
 
 	server := &http.Server{
-		Addr:    ":9000",
-		Handler: http.HandlerFunc(proxyHandler),
+		Addr:         ":9000",
+		Handler:      http.HandlerFunc(proxyHandler),
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  5 * time.Minute,
 	}
 
-	// Enable HTTP/2 support
-	http2.ConfigureServer(server, &http2.Server{})
+	// Enable HTTP/2 support with settings
+	http2.ConfigureServer(server, &http2.Server{
+		MaxConcurrentStreams: 250,
+		IdleTimeout:          5 * time.Minute,
+	})
 
-	log.Printf("Starting proxy server on %s", server.Addr)
+	fileLogger.Log("Proxy server started successfully")
 	if err := server.ListenAndServe(); err != nil {
-		log.Fatalf("Server failed: %v", err)
+		fileLogger.Log("Server failed: %v", err)
+		os.Exit(1)
 	}
 }
 
@@ -289,7 +454,7 @@ func enableCors(w http.ResponseWriter) {
 }
 
 func proxyHandler(w http.ResponseWriter, r *http.Request) {
-	log.Printf("Received request: %s %s", r.Method, r.URL.Path)
+	logf("Received request: %s %s", r.Method, r.URL.Path)
 
 	if r.Method == "OPTIONS" {
 		enableCors(w)
@@ -301,46 +466,46 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	// Validate API key
 	authHeader := r.Header.Get("Authorization")
 	if !strings.HasPrefix(authHeader, "Bearer ") {
-		log.Printf("Missing or invalid Authorization header")
+		logf("Missing or invalid Authorization header")
 		http.Error(w, "Missing or invalid Authorization header", http.StatusUnauthorized)
 		return
 	}
 
 	userAPIKey := strings.TrimPrefix(authHeader, "Bearer ")
 	if userAPIKey != deepseekAPIKey {
-		log.Printf("Invalid API key provided")
+		logf("Invalid API key provided")
 		http.Error(w, "Invalid API key", http.StatusUnauthorized)
 		return
 	}
 
 	// Handle /v1/models endpoint
 	if r.URL.Path == "/v1/models" && r.Method == "GET" {
-		log.Printf("Handling /v1/models request")
+		logf("Handling /v1/models request")
 		handleModelsRequest(w)
 		return
 	}
 
 	// Log headers for debugging
-	log.Printf("Request headers: %+v", r.Header)
+	logf("Request headers: %+v", r.Header)
 
 	// Read and log request body for debugging
 	var chatReq ChatRequest
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		log.Printf("Error reading request body: %v", err)
+		logError("Error reading request body: %v", err)
 		http.Error(w, "Error reading request", http.StatusBadRequest)
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewBuffer(body))
 
 	if err := json.Unmarshal(body, &chatReq); err != nil {
-		log.Printf("Error parsing request JSON: %v", err)
-		log.Printf("Raw request body: %s", string(body))
+		logError("Error parsing request JSON: %v", err)
+		logf("Raw request body: %s", string(body))
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
 
-	log.Printf("Parsed request: %+v", chatReq)
+	logf("Parsed request: %+v", chatReq)
 
 	// Handle models endpoint
 	if r.URL.Path == "/v1/models" || r.URL.Path == "/models" {
@@ -357,7 +522,7 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Only handle chat completions
 	if requestPath != "/v1/chat/completions" {
-		log.Printf("Invalid path: %s (normalized: %s)", r.URL.Path, requestPath)
+		logf("Invalid path: %s (normalized: %s)", r.URL.Path, requestPath)
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -365,23 +530,23 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	// Restore the body for further reading
 	r.Body = io.NopCloser(bytes.NewBuffer(body))
 
-	log.Printf("Request body: %s", string(body))
+	logDebug("Request body: %s", string(body))
 
 	// Parse the request to check for streaming - reuse existing chatReq
 	if err := json.Unmarshal(body, &chatReq); err != nil {
-		log.Printf("Error parsing request JSON: %v", err)
+		logError("Error parsing request JSON: %v", err)
 		http.Error(w, "Error parsing request", http.StatusBadRequest)
 		return
 	}
 
-	log.Printf("Requested model: %s", chatReq.Model)
+	logf("Requested model: %s", chatReq.Model)
 
 	// Store original model name for response
 	originalModel := chatReq.Model
-	
+
 	// Convert to deepseek-chat internally
 	chatReq.Model = deepseekChatModel
-	log.Printf("Model converted to: %s (original: %s)", deepseekChatModel, originalModel)
+	logf("Model converted to: %s (original: %s)", deepseekChatModel, originalModel)
 
 	// Convert to DeepSeek request format
 	deepseekReq := DeepSeekRequest{
@@ -424,14 +589,14 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	// Create new request body
 	modifiedBody, err := json.Marshal(deepseekReq)
 	if err != nil {
-		log.Printf("Error creating modified request body: %v", err)
+		logError("Error creating modified request body: %v", err)
 		http.Error(w, "Error creating modified request", http.StatusInternalServerError)
 		return
 	}
 
-	log.Printf("========== Request to DeepSeek ==========")
-	log.Printf("Modified request body: %s", string(modifiedBody))
-	log.Printf("==========================================")
+	logf("========== Request to DeepSeek ==========")
+	logDebug("Modified request body: %s", string(modifiedBody))
+	logf("==========================================")
 
 	// Create the proxy request to DeepSeek
 	targetURL := activeConfig.endpoint + r.URL.Path
@@ -439,10 +604,10 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 		targetURL += "?" + r.URL.RawQuery
 	}
 
-	log.Printf("Forwarding to: %s", targetURL)
+	logf("Forwarding to: %s", targetURL)
 	proxyReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(modifiedBody))
 	if err != nil {
-		log.Printf("Error creating proxy request: %v", err)
+		logf("Error creating proxy request: %v", err)
 		http.Error(w, "Error creating proxy request", http.StatusInternalServerError)
 		return
 	}
@@ -462,7 +627,7 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 		proxyReq.Header.Set("Accept-Language", acceptLanguage)
 	}
 
-	log.Printf("Proxy request headers: %v", proxyReq.Header)
+	logf("Proxy request headers: %v", proxyReq.Header)
 
 	// Create a custom client with keepalive
 	client := &http.Client{
@@ -476,27 +641,27 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 	// Send the request
 	resp, err := client.Do(proxyReq)
 	if err != nil {
-		log.Printf("Error forwarding request: %v", err)
+		logf("Error forwarding request: %v", err)
 		http.Error(w, "Error forwarding request", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
-	log.Printf("========== DeepSeek Response ==========")
-	log.Printf("Status: %d", resp.StatusCode)
-	log.Printf("Headers: %v", resp.Header)
+	logf("========== DeepSeek Response ==========")
+	logf("Status: %d", resp.StatusCode)
+	logf("Headers: %v", resp.Header)
 
 	// Handle error responses
 	if resp.StatusCode >= 400 {
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
-			log.Printf("Error reading error response: %v", err)
+			logf("Error reading error response: %v", err)
 			http.Error(w, "Error reading response", http.StatusInternalServerError)
 			return
 		}
-		log.Printf("========== DeepSeek ERROR Response Body ==========")
-		log.Printf("%s", string(respBody))
-		log.Printf("===================================================")
+		logf("========== DeepSeek ERROR Response Body ==========")
+		logf("%s", string(respBody))
+		logf("===================================================")
 
 		// Forward the error response
 		for k, v := range resp.Header {
@@ -519,9 +684,9 @@ func proxyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleStreamingResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, originalModel string) {
-	log.Printf("Starting streaming response handling with model: %s", originalModel)
-	log.Printf("Response status: %d", resp.StatusCode)
-	log.Printf("Response headers: %+v", resp.Header)
+	logf("Starting streaming response handling with model: %s", originalModel)
+	logf("Response status: %d", resp.StatusCode)
+	logf("Response headers: %+v", resp.Header)
 
 	// Set headers for streaming response
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -534,7 +699,7 @@ func handleStreamingResponse(w http.ResponseWriter, r *http.Request, resp *http.
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		log.Printf("Warning: ResponseWriter does not support Flush")
+		logf("Warning: ResponseWriter does not support Flush")
 	}
 
 	for {
@@ -543,7 +708,7 @@ func handleStreamingResponse(w http.ResponseWriter, r *http.Request, resp *http.
 			if err == io.EOF {
 				break
 			}
-			log.Printf("Error reading stream: %v", err)
+			logf("Error reading stream: %v", err)
 			return
 		}
 
@@ -602,23 +767,23 @@ func handleStreamingResponse(w http.ResponseWriter, r *http.Request, resp *http.
 		}
 	}
 
-	log.Printf("Streaming response completed")
+	logf("Streaming response completed")
 }
 
 func handleRegularResponse(w http.ResponseWriter, resp *http.Response, originalModel string) {
-	log.Printf("Handling regular (non-streaming) response")
-	log.Printf("Response status: %d", resp.StatusCode)
-	log.Printf("Response headers: %+v", resp.Header)
+	logf("Handling regular (non-streaming) response")
+	logf("Response status: %d", resp.StatusCode)
+	logf("Response headers: %+v", resp.Header)
 
 	// Read and log response body
 	body, err := readResponse(resp)
 	if err != nil {
-		log.Printf("Error reading response: %v", err)
+		logf("Error reading response: %v", err)
 		http.Error(w, "Error reading response from upstream", http.StatusInternalServerError)
 		return
 	}
 
-	log.Printf("Original response body: %s", string(body))
+	logDebug("Original response body: %s", string(body))
 
 	// Parse the DeepSeek response
 	var deepseekResp struct {
@@ -639,7 +804,7 @@ func handleRegularResponse(w http.ResponseWriter, resp *http.Response, originalM
 	}
 
 	if err := json.Unmarshal(body, &deepseekResp); err != nil {
-		log.Printf("Error parsing DeepSeek response: %v", err)
+		logf("Error parsing DeepSeek response: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -688,12 +853,12 @@ func handleRegularResponse(w http.ResponseWriter, resp *http.Response, originalM
 
 		// Ensure tool calls are properly formatted in the message
 		if len(choice.Message.ToolCalls) > 0 {
-			log.Printf("Processing %d tool calls in choice %d", len(choice.Message.ToolCalls), i)
+			logf("Processing %d tool calls in choice %d", len(choice.Message.ToolCalls), i)
 			for j, tc := range choice.Message.ToolCalls {
-				log.Printf("Tool call %d: %+v", j, tc)
+				logDebug("Tool call %d: %+v", j, tc)
 				// Ensure the tool call has the required fields
 				if tc.Function.Name == "" {
-					log.Printf("Warning: Empty function name in tool call %d", j)
+					logf("Warning: Empty function name in tool call %d", j)
 					continue
 				}
 				// Keep the tool call as is since it's already in the correct format
@@ -705,18 +870,18 @@ func handleRegularResponse(w http.ResponseWriter, resp *http.Response, originalM
 	// Convert back to JSON
 	modifiedBody, err := json.Marshal(openAIResp)
 	if err != nil {
-		log.Printf("Error creating modified response: %v", err)
+		logf("Error creating modified response: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
-	log.Printf("Modified response body: %s", string(modifiedBody))
+	logf("Modified response body: %s", string(modifiedBody))
 
 	// Set response headers
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	w.Write(modifiedBody)
-	log.Printf("Modified response sent successfully")
+	logf("Modified response sent successfully")
 }
 
 func copyHeaders(dst, src http.Header) {
@@ -738,8 +903,8 @@ func copyHeaders(dst, src http.Header) {
 }
 
 func handleModelsRequest(w http.ResponseWriter) {
-	log.Printf("Handling models request")
-	
+	logf("Handling models request")
+
 	// Get the requested model from the query parameters
 	response := ModelsResponse{
 		Object: "list",
@@ -755,7 +920,7 @@ func handleModelsRequest(w http.ResponseWriter) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
-	log.Printf("Models response sent successfully")
+	logf("Models response sent successfully")
 }
 
 func readResponse(resp *http.Response) ([]byte, error) {

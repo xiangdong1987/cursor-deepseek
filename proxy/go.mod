@@ -1,4 +1,4 @@
-module cursor-deepseek
+module cursor-deepseek/proxy
 
 go 1.19
 

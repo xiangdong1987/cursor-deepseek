@@ -1,3 +1,6 @@
+//go:build openrouter
+// +build openrouter
+
 package main
 
 import (
