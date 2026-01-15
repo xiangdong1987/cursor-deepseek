@@ -13,3 +13,8 @@
 # OS
 .DS_Store
 Thumbs.db
+
+# Go module checksums
+go.sum
+**/go.sum
+go.work.sum
